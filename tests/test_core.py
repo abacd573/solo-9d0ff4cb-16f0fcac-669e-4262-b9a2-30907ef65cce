@@ -10,7 +10,7 @@ import pytest
 
 from app.config import Settings
 from app.model import TwoLayerClassifier
-from app.state import JobStatus, TrainingManager
+from app.state import CapacityError, JobStatus, TrainingManager
 from app.storage import CheckpointStore
 
 
@@ -25,6 +25,7 @@ def _settings(tmp_path: str, **overrides) -> Settings:
         data_dir=tmp_path,
         checkpoint_name="checkpoint.npz",
         max_job_history=1000,
+        train_capacity_rows=256,
     )
     base.update(overrides)
     return Settings(**base)
@@ -198,4 +199,126 @@ def test_job_history_is_bounded():
         # Newest three survive, oldest three were evicted.
         assert all(job_id not in manager._jobs for job_id in ids[:3])
         assert all(job_id in manager._jobs for job_id in ids[3:])
+        manager.shutdown()
+
+
+# --------------------------------------------------------------------------- #
+# Capacity admission control
+# --------------------------------------------------------------------------- #
+def _wait_until(predicate, timeout: float = 5.0) -> bool:
+    import time
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if predicate():
+            return True
+        time.sleep(0.005)
+    return False
+
+
+def test_capacity_counts_queued_and_running_rows_and_rejects_whole_batch():
+    with tempfile.TemporaryDirectory() as tmp:
+        settings = _settings(tmp, train_capacity_rows=10)
+        manager = TrainingManager(settings, CheckpointStore(settings))
+        rng = np.random.default_rng(20)
+        x, y = _batch(rng, n=6, d=6, k=3)
+
+        first = manager.submit_training(x[:6], y[:6], delay_seconds=0.4)
+        assert _wait_until(lambda: manager.state_snapshot()["in_flight"] is not None)
+        # 6 rows in flight -> 4 rows remaining; a 5-row batch is rejected whole.
+        with pytest.raises(CapacityError) as excinfo:
+            manager.submit_training(x[:5], y[:5], delay_seconds=0.0)
+        assert excinfo.value.remaining_rows == 4
+        cap = manager.state_snapshot()["capacity"]
+        assert cap == {"capacity_rows": 10, "used_rows": 6, "remaining_rows": 4}
+        # A batch that fits exactly is admitted.
+        second = manager.submit_training(x[:4], y[:4], delay_seconds=0.0)
+        assert manager.state_snapshot()["capacity"]["used_rows"] == 10
+        assert _wait_until(lambda: manager.state_snapshot()["capacity"]["used_rows"] == 0)
+        manager.wait_for_job(first.job_id)
+        manager.wait_for_job(second.job_id)
+        manager.shutdown()
+
+
+def test_capacity_is_held_while_caller_wait_times_out():
+    with tempfile.TemporaryDirectory() as tmp:
+        settings = _settings(tmp, train_capacity_rows=8)
+        manager = TrainingManager(settings, CheckpointStore(settings))
+        rng = np.random.default_rng(21)
+        x, y = _batch(rng, n=8, d=6, k=3)
+
+        job = manager.submit_training(x, y, delay_seconds=0.5)
+        # The caller gives up...
+        assert manager.wait_for_job(job.job_id, timeout=0.05).status in (
+            JobStatus.PENDING,
+            JobStatus.RUNNING,
+        )
+        # ...but the job keeps its rows until it actually finishes.
+        assert manager.state_snapshot()["capacity"]["used_rows"] == 8
+        with pytest.raises(CapacityError):
+            manager.submit_training(x[:1], y[:1], delay_seconds=0.0)
+        finished = manager.wait_for_job(job.job_id, timeout=5)
+        assert finished.status == JobStatus.COMMITTED
+        assert manager.state_snapshot()["capacity"]["used_rows"] == 0
+        # Payload released, result still queryable by job id.
+        assert finished.features_released is True
+        assert finished.x is None and finished.y is None
+        assert manager.get_job(job.job_id).snapshot()["status"] == "committed"
+        manager.shutdown()
+
+
+def test_commit_supersedes_queued_jobs_before_any_compute():
+    with tempfile.TemporaryDirectory() as tmp:
+        settings = _settings(tmp, train_capacity_rows=30)
+        manager = TrainingManager(settings, CheckpointStore(settings))
+        rng = np.random.default_rng(22)
+        x, y = _batch(rng, n=10, d=6, k=3)
+
+        job_a = manager.submit_training(x, y, delay_seconds=0.3)
+        assert _wait_until(lambda: manager.state_snapshot()["in_flight"] is not None)
+        job_b = manager.submit_training(x, y, delay_seconds=0.0)
+        job_c = manager.submit_training(x, y, delay_seconds=0.0)
+        assert manager.state_snapshot()["capacity"]["used_rows"] == 30
+
+        done_a = manager.wait_for_job(job_a.job_id, timeout=5)
+        done_b = manager.wait_for_job(job_b.job_id, timeout=5)
+        done_c = manager.wait_for_job(job_c.job_id, timeout=5)
+        assert done_a.status == JobStatus.COMMITTED
+        assert done_b.status == JobStatus.CONFLICT
+        assert done_c.status == JobStatus.CONFLICT
+        assert done_b.conflict_with_version == done_a.committed_version == 1
+        # Superseded jobs never ran: compute_delay is irrelevant, they were
+        # resolved before the worker picked them up, and rows came back.
+        assert not done_b.capacity_held and not done_c.capacity_held
+        assert done_b.rows == 10 and done_c.rows == 10
+        assert done_b.features_released and done_c.features_released
+        assert manager.state_snapshot()["capacity"] == {
+            "capacity_rows": 30,
+            "used_rows": 0,
+            "remaining_rows": 30,
+        }
+        assert manager.state_snapshot()["weights_version"] == 1
+        # The freed rows are immediately usable.
+        retry = manager.submit_training(x, y, delay_seconds=0.0)
+        assert manager.wait_for_job(retry.job_id, timeout=5).status == JobStatus.COMMITTED
+        manager.shutdown()
+
+
+def test_superseded_rows_are_usable_while_commit_of_next_job_in_flight():
+    with tempfile.TemporaryDirectory() as tmp:
+        settings = _settings(tmp, train_capacity_rows=10)
+        manager = TrainingManager(settings, CheckpointStore(settings))
+        rng = np.random.default_rng(23)
+        x, y = _batch(rng, n=5, d=6, k=3)
+
+        job_a = manager.submit_training(x, y, delay_seconds=0.2)
+        assert _wait_until(lambda: manager.state_snapshot()["in_flight"] is not None)
+        job_b = manager.submit_training(x, y, delay_seconds=0.4)  # queued, 5 rows
+        manager.wait_for_job(job_a.job_id, timeout=5)
+        # A committed -> B was superseded, so all 10 rows are free again even
+        # though the worker may not have processed the wakeup yet.
+        assert manager.state_snapshot()["capacity"]["used_rows"] == 0
+        third = manager.submit_training(x, y, delay_seconds=0.0)
+        assert third.status in (JobStatus.PENDING, JobStatus.RUNNING)
+        manager.wait_for_job(job_b.job_id, timeout=5)
+        manager.wait_for_job(third.job_id, timeout=5)
         manager.shutdown()

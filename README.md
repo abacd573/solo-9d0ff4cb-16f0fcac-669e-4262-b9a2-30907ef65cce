@@ -17,7 +17,8 @@
 - 拓扑/超参全部走环境变量：`FT_INPUT_DIM`（默认 20）、`FT_HIDDEN_DIM`（16）、
   `FT_NUM_CLASSES`（2）、`FT_LEARNING_RATE`（0.05）、`FT_MOMENTUM`（0.9）、`FT_SEED`（42）、
   `FT_DATA_DIR`（默认 `/data`）、`FT_CHECKPOINT_NAME`（`checkpoint.npz`）、
-  `FT_MAX_JOB_HISTORY`（内存中保留的历史任务数，默认 1000，超限只淘汰已结束的旧任务）。
+  `FT_MAX_JOB_HISTORY`（内存中保留的历史任务数，默认 1000，超限只淘汰已结束的旧任务）、
+  `FT_TRAIN_CAPACITY_ROWS`（训练容量上限，按排队 + 计算中批次的总行数计，默认 256）。
 
 ## 2. 冻结语义（核心规则）
 
@@ -50,7 +51,25 @@ update_feature = (开算时未冻结) 且 (提交时代际 == 开算时代际)
 - 版本号每次成功提交 +1，连续不回退；基于新版本重新提交即可成功。
 - 单工作线程 + 条件变量串行化“提交”临界区，保证检查点与内存状态严格一致。
 
-## 4. 持久化与重启
+## 4. 训练容量上限（准入控制）
+
+多工位同时提交时，积压批次会占住训练服务内存，因此 `/train` 增加可配置容量上限：
+
+- **计量口径**：排队中（pending）+ 计算中（running）批次的总行数，上限
+  `FT_TRAIN_CAPACITY_ROWS`（默认 256；`docker-compose.yml` 演示值 24）。
+- **整批准入**：新批次行数超过剩余容量时**整批退回**，返回 **HTTP 429**，
+  `detail` 中给出 `requested_rows` / `capacity_rows` / `used_rows` / `remaining_rows`
+  与中文说明，并带 `Retry-After: 1`；不会部分受理。
+- **超时不归还**：调用方 `wait_timeout` 到期只是放弃本次等待，任务照常占用行数，
+  直到任务真正结束（committed / conflict / failed）才归还，避免“等不到结果但内存被重复计入”。
+- **冲突即归还**：新版权重成功写入检查点后，所有基于旧版本的排队任务**立即**判为
+  `conflict`（等待中的请求收到 **HTTP 409**），它们跳过计算、删除特征/标签，
+  占用的行数立刻回到可用池，可马上受理新请求。
+- **结果可查**：任务结束（任何终态）即释放 `x`/`y` 特征与标签数组
+  （`features_released=true`），结果仍按现有规则通过 `GET /train/{job_id}` 查询。
+- `GET /state` 的 `capacity` 字段实时展示 `capacity_rows` / `used_rows` / `remaining_rows`。
+
+## 5. 持久化与重启
 
 - 每次成功提交、每次冻结/解冻翻转、每次 reset 都把全部权重、动量、
   `weights_version`、`frozen`、`freeze_generation`、最后一步信息写入单个
@@ -59,13 +78,13 @@ update_feature = (开算时未冻结) 且 (提交时代际 == 开算时代际)
 - 重启时自动加载最后提交的状态，从该版本继续；`docker-compose.yml` 用命名卷
   `checkpoint-data` 挂到容器 `/data`，容器重建后检查点仍在。
 
-## 5. HTTP 接口
+## 6. HTTP 接口
 
 | 方法/路径 | 说明 |
 |---|---|
-| `POST /train` | 提交一步训练。body：`features`（`[batch, input_dim]`）、`labels`、可选 `compute_delay`（演示慢步，秒）、`wait`（默认 true 等结果） |
+| `POST /train` | 提交一步训练。body：`features`（`[batch, input_dim]`）、`labels`、可选 `compute_delay`（演示慢步，秒）、`wait`（默认 true 等结果）、`wait_timeout`（最长等待秒数）。容量不足返回 429 并附剩余行数 |
 | `GET /train/{job_id}` | 查询任务状态；冲突返回 409 并在 `detail.job` 中给出原因 |
-| `GET /state` | 权重版本、冻结标记、冻结代际、进行中任务、队列长度、最后一步 |
+| `GET /state` | 权重版本、冻结标记、冻结代际、进行中任务、队列长度、容量占用、最后一步 |
 | `GET /weights` | 两层全部权重 |
 | `GET /momentum` | 四个动量缓冲 |
 | `POST /freeze` | body `{"frozen": true/false}`，即时返回，含 `transitioned` 与当前 in-flight 任务 |
@@ -75,7 +94,7 @@ update_feature = (开算时未冻结) 且 (提交时代际 == 开算时代际)
 输入校验：维度不符、标签越界、空批次、特征/标签数量不一致均返回 422 并带中文说明。
 交互式 Swagger 文档在 **`/docs`**，OpenAPI Schema 在 `/openapi.json`。
 
-## 6. 启动方式
+## 7. 启动方式
 
 ### Docker Compose（交付方式）
 
@@ -97,18 +116,19 @@ FT_DATA_DIR=./data uvicorn app.main:app --host 127.0.0.1 --port 8000
 ### 一键演示与自测
 
 ```bash
-scripts/demo.sh                                   # 手工演示各场景
+scripts/demo.sh                                   # 手工演示各场景（含容量与冲突归还）
 FT_BASE_URL=http://127.0.0.1:8000 \
   FT_PERSIST_MARKER=/tmp/snap.json \
-  python scripts/selftest.py                      # 27 项黑盒断言
+  FT_TRAIN_CAPACITY_ROWS=24 \
+  python scripts/selftest.py                      # 41 项黑盒断言（容量场景按 24 行）
 # 重启进程后：
 FT_BASE_URL=http://127.0.0.1:8000 \
   FT_PERSIST_MARKER=/tmp/snap.json \
   python scripts/restart_check.py                 # 重启持久化比对
-pytest tests/ -q                                  # 7 项进程内单元测试
+pytest tests/ -q                                  # 12 项进程内单元测试
 ```
 
-## 7. 目录结构
+## 8. 目录结构
 
 ```
 app/
@@ -122,11 +142,14 @@ scripts/       # 黑盒自测、重启比对、演示脚本
 docker-compose.yml / Dockerfile / requirements.txt
 ```
 
-## 8. 实测结果摘要（详见交付说明）
+## 9. 实测结果摘要（详见交付说明）
 
-- 单元测试 7/7 通过；黑盒 HTTP 自测 **27/27 通过**；重启持久化 4/4 通过。
+- 单元测试 **12/12 通过**；黑盒 HTTP 自测 **41/41 通过**；重启持久化 4/4 通过。
 - 重点场景“一步训练中先冻结再解冻”：冻结接口 8 ms 内返回（该步计算 0.8 s），
   任务最终 `feature_updated=false`，`W1/b1` 权重与动量逐元素不变，`W2/b2` 正常更新；
   解冻后下一步 `feature_updated=true`，特征层动量在保留值上继续累积。
+- 容量（24 行预算）：占满后新批次整批 429（`remaining_rows=0`）；等待 0.1 s 超时的
+  24 行任务在计算期间仍占用 24 行，结束后归零；1 个计算中 + 3 个排队（共 24 行）
+  在首个任务提交后，3 个排队请求全部立即收到 409，行数随即归零且可再受理 24 行整批。
 - 并发：8 个同版本人工并发步 → 1 个提交、7 个 409，版本号连续为 1，检查点未被冲突步覆盖；
   期间连续冻结/解冻往返最大 33.7 ms。

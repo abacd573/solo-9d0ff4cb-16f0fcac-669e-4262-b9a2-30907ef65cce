@@ -14,6 +14,10 @@ services:
       FT_MOMENTUM: "0.9"
       FT_SEED: "42"
       FT_DATA_DIR: "/data"
+      # Admission control: rows across all queued + computing batches.
+      # A batch that does not fit is rejected whole with HTTP 429.
+      FT_TRAIN_CAPACITY_ROWS: "24"
+      FT_MAX_JOB_HISTORY: "1000"
     volumes:
       - checkpoint-data:/data
     restart: unless-stopped

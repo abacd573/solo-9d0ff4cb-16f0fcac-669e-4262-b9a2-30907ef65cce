@@ -17,6 +17,12 @@ Scenarios
 5. optimistic concurrency: two steps based on the same weights -> first
    commits, second gets HTTP 409 and the committed checkpoint is untouched
 6. freeze/unfreeze is answered while a step is still computing (responsiveness)
+7. capacity admission: a batch that overflows the remaining row budget is
+   rejected whole with HTTP 429 and the remaining rows; a caller whose ``wait``
+   times out keeps its rows charged until the job really finishes
+8. capacity released by version conflict: queued jobs based on the old version
+   become 409 as soon as the new checkpoint is written, are never computed, and
+   their rows can be reused immediately
 
 Restart persistence is checked by ``restart_check.py`` against the snapshot
 written to ``FT_PERSIST_MARKER``.
@@ -37,6 +43,7 @@ BASE_URL = os.environ.get("FT_BASE_URL", "http://127.0.0.1:8000").rstrip("/")
 INPUT_DIM = int(os.environ.get("FT_INPUT_DIM", "20"))
 NUM_CLASSES = int(os.environ.get("FT_NUM_CLASSES", "2"))
 DEMO_DELAY = float(os.environ.get("FT_DEMO_DELAY", "0.8"))
+CAPACITY_ROWS = int(os.environ.get("FT_TRAIN_CAPACITY_ROWS", "24"))
 
 PASS = "PASS"
 FAIL = "FAIL"
@@ -84,6 +91,27 @@ def make_batch(seed: int, n: int = 8) -> Dict[str, Any]:
     }
 
 
+def capacity() -> Dict[str, int]:
+    _, state = request("GET", "/state")
+    return state["capacity"]
+
+
+def wait_for(predicate, timeout: float = 10.0) -> bool:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if predicate():
+            return True
+        time.sleep(0.02)
+    return False
+
+
+def submit_expect_429(batch: Dict[str, Any]) -> Dict[str, Any]:
+    status, body = request("POST", "/train", {**batch, "wait": False})
+    if status != 429:
+        raise AssertionError(f"expected HTTP 429 for overflowing batch, got {status}: {body}")
+    return body["detail"]
+
+
 def arrays() -> Tuple[Dict[str, List[Any]], Dict[str, List[Any]]]:
     _, w = request("GET", "/weights")
     _, m = request("GET", "/momentum")
@@ -127,6 +155,7 @@ def has_nonzero(values: Any) -> bool:
 
 def main() -> int:
     print(f"== self-test against {BASE_URL} ==")
+    print(f"   capacity budget = {CAPACITY_ROWS} rows")
     try:
         # 0. deterministic starting point ------------------------------------
         request("POST", "/reset", expect_status=200)
@@ -226,6 +255,76 @@ def main() -> int:
         retry = train_sync(make_batch(12))
         check("基于最新版本重新提交可成功（版本推进到 2）",
               retry["status"] == "committed" and retry["committed_version"] == 2)
+
+        # 7. capacity admission + wait-timeout keeps rows charged ---------------
+        request("POST", "/reset", expect_status=200)
+        cap0 = capacity()
+        require(cap0["capacity_rows"] == CAPACITY_ROWS and cap0["used_rows"] == 0,
+                "重置后容量预算满额可用", json.dumps(cap0, ensure_ascii=False))
+
+        # The caller waits only briefly; the job itself runs longer.
+        slow_batch = make_batch(20, n=CAPACITY_ROWS)
+        status, body = request("POST", "/train", {
+            **slow_batch, "compute_delay": DEMO_DELAY, "wait": True, "wait_timeout": 0.1,
+        })
+        require(status == 200 and body["job"]["status"] in ("pending", "running"),
+                "等待超时：接口返回未结束的任务而非报错",
+                json.dumps(body, ensure_ascii=False))
+        timed_out_id = body["job"]["job_id"]
+        cap_busy = capacity()
+        check("等待超时后任务照常占用行数（批次全部行数仍在用）",
+              cap_busy["used_rows"] == CAPACITY_ROWS and cap_busy["remaining_rows"] == 0,
+              json.dumps(cap_busy, ensure_ascii=False))
+
+        overflow = submit_expect_429(make_batch(21, n=1))
+        check("余量不足：整批退回 HTTP 429 并给出剩余行数",
+              overflow["remaining_rows"] == 0 and overflow["requested_rows"] == 1
+              and overflow["capacity_rows"] == CAPACITY_ROWS,
+              json.dumps(overflow, ensure_ascii=False))
+
+        finished = wait_job(timed_out_id)
+        check("超时的任务仍正常完成", finished["status"] == "committed",
+              json.dumps(finished, ensure_ascii=False))
+        check("任务结束即释放行数", capacity()["used_rows"] == 0,
+              json.dumps(capacity(), ensure_ascii=False))
+        check("任务结束释放特征与标签，结果仍可按任务 ID 查询",
+              finished["features_released"] is True
+              and wait_job(timed_out_id)["status"] == "committed")
+        admitted = train_async(make_batch(22, n=1), delay=0.0)
+        wait_job(admitted["job_id"])
+        check("释放后新请求立即可受理", capacity()["used_rows"] == 0)
+
+        # 8. version conflict returns queued rows immediately ------------------
+        request("POST", "/reset", expect_status=200)
+        job_a = train_async(make_batch(30, n=6), delay=DEMO_DELAY)
+        require(wait_for(lambda: (request("GET", "/state")[1]["in_flight"] or {})
+                         .get("job_id") == job_a["job_id"]),
+                "冲突场景：首个任务已开始计算")
+        queued = [train_async(make_batch(40 + i, n=6), delay=0.0) for i in range(3)]
+        cap_before = capacity()
+        require(cap_before["used_rows"] == 24,
+                "冲突场景：计算中 + 3 个排队批次共占 24 行",
+                json.dumps(cap_before, ensure_ascii=False))
+        wait_job(job_a["job_id"])
+        cap_after_commit = capacity()
+        check("新检查点写入后，旧版排队任务的行数立即归还（当前仅剩可能被取走的部分）",
+              cap_after_commit["used_rows"] == 0,
+              json.dumps(cap_after_commit, ensure_ascii=False))
+        conflicts = []
+        for item in queued:
+            status_q, body_q = request("GET", f"/train/{item['job_id']}")
+            conflicts.append((status_q, body_q))
+        check("仍在等待的排队请求收到 HTTP 409 冲突",
+              all(s == 409 and b["detail"]["job"]["status"] == "conflict"
+                  for s, b in conflicts),
+              json.dumps([b for _, b in conflicts], ensure_ascii=False))
+        check("被判冲突的批次跳过计算（未产生提交版本，版本仍为 1）",
+              capacity()["used_rows"] == 0
+              and request("GET", "/state")[1]["weights_version"] == 1)
+        fresh = train_sync(make_batch(50, n=24))
+        check("腾出的行数立即用于新请求（24 行整批成功）",
+              fresh["status"] == "committed" and fresh["committed_version"] == 2,
+              json.dumps(fresh, ensure_ascii=False))
 
         # 6. persistence snapshot for the restart check -----------------------
         _, pre_restart = request("GET", "/state")

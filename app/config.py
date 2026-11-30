@@ -44,6 +44,7 @@ class Settings:
     data_dir: str
     checkpoint_name: str
     max_job_history: int
+    train_capacity_rows: int
 
     @property
     def checkpoint_path(self) -> str:
@@ -60,11 +61,14 @@ def load_settings() -> Settings:
     data_dir = os.environ.get("FT_DATA_DIR", "/data")
     checkpoint_name = os.environ.get("FT_CHECKPOINT_NAME", "checkpoint.npz")
     max_job_history = _int_env("FT_MAX_JOB_HISTORY", 1000)
+    train_capacity_rows = _int_env("FT_TRAIN_CAPACITY_ROWS", 256)
 
     if min(input_dim, hidden_dim, num_classes) < 1:
         raise ValueError("FT_INPUT_DIM, FT_HIDDEN_DIM and FT_NUM_CLASSES must be >= 1")
     if max_job_history < 1:
         raise ValueError("FT_MAX_JOB_HISTORY must be >= 1")
+    if train_capacity_rows < 1:
+        raise ValueError("FT_TRAIN_CAPACITY_ROWS must be >= 1")
     if not 0.0 <= momentum < 1.0:
         raise ValueError("FT_MOMENTUM must satisfy 0.0 <= momentum < 1.0")
     if learning_rate <= 0.0:
@@ -79,4 +83,5 @@ def load_settings() -> Settings:
         data_dir=data_dir,
         checkpoint_name=checkpoint_name,
         max_job_history=max_job_history,
+        train_capacity_rows=train_capacity_rows,
     )

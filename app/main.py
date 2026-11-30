@@ -24,7 +24,7 @@ from fastapi import FastAPI, HTTPException
 from pydantic import BaseModel, Field, field_validator
 
 from .config import load_settings
-from .state import Job, JobStatus, TrainingManager
+from .state import CapacityError, Job, JobStatus, TrainingManager
 from .storage import CheckpointStore
 
 settings = load_settings()
@@ -45,6 +45,8 @@ app = FastAPI(
         "FastAPI + NumPy 实现的两层分类器微调服务。可冻结特征层只训练分类层，"
         "训练步异步执行，冻结/解冻即时生效，基于权重版本做乐观并发控制，"
         "状态持久化到检查点文件，重启后从最后提交的状态继续。"
+        "训练入口按排队与计算中批次的总行数限容：余量不足整批返回 429，"
+        "任务结束即释放行数与特征/标签内存，旧版本排队任务在新检查点写入后立即判为冲突。"
     ),
     lifespan=lifespan,
 )
@@ -146,7 +148,18 @@ def root() -> dict:
     }
 
 
-@app.post("/train", tags=["training"])
+@app.post(
+    "/train",
+    tags=["training"],
+    responses={
+        429: {
+            "description": (
+                "训练容量不足：排队 + 计算中批次的总行数超过 FT_TRAIN_CAPACITY_ROWS。"
+                "整批退回，detail.remaining_rows 给出剩余行数"
+            ),
+        },
+    },
+)
 def train(request: TrainRequest) -> dict:
     if len(request.features) != len(request.labels):
         raise HTTPException(
@@ -159,7 +172,24 @@ def train(request: TrainRequest) -> dict:
 
     x = np.asarray(request.features, dtype=np.float64)
     y = np.asarray(request.labels, dtype=np.int64)
-    job = manager.submit_training(x, y, delay_seconds=request.compute_delay)
+    try:
+        job = manager.submit_training(x, y, delay_seconds=request.compute_delay)
+    except CapacityError as exc:
+        raise HTTPException(
+            status_code=429,
+            detail={
+                "message": (
+                    f"训练容量不足：本批 {exc.requested_rows} 行，剩余容量仅 "
+                    f"{exc.remaining_rows} 行（已占用 {exc.used_rows}/"
+                    f"{exc.capacity_rows} 行）；整批未受理，请稍后重试"
+                ),
+                "requested_rows": exc.requested_rows,
+                "capacity_rows": exc.capacity_rows,
+                "used_rows": exc.used_rows,
+                "remaining_rows": exc.remaining_rows,
+            },
+            headers={"Retry-After": "1"},
+        ) from exc
 
     if request.wait:
         finished = manager.wait_for_job(job.job_id, timeout=request.wait_timeout)

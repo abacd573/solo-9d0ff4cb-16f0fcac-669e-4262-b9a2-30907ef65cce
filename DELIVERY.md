@@ -32,7 +32,26 @@
   API 返回 **HTTP 409**，模型与检查点零改动；先提交者版本 +1 并落盘。
 - 单工作线程串行化所有提交临界区，不存在两个提交同时落盘的窗口。
 
-### 5. 可查询与重启续训
+### 5. 训练容量上限（准入控制）
+
+- `FT_TRAIN_CAPACITY_ROWS`（默认 256，compose 演示值 24）限定**排队 + 计算中批次的总行数**；
+  `state._used_rows` 在持锁下维护，提交时整批检查，放不下就抛 `CapacityError`，
+  HTTP 层转成 **429**，`detail` 返回 `requested_rows / capacity_rows / used_rows / remaining_rows`。
+- 行数只在任务抵达终态时归还：**`wait_timeout` 到期不归还**（任务仍在计算，内存仍占用），
+  避免了“调用方放弃等待即释放”导致的容量超卖。
+- 任务终态统一 `release_payload()` 释放 `x`/`y` 引用并 `_release_job_rows()` 归还行数；
+  任务快照（状态、loss、版本、冲突信息）仍在 `_jobs` 中，`GET /train/{job_id}` 照常可查。
+
+### 6. 新检查点写入后，旧版排队任务立即冲突
+
+- `_commit()` 在持锁状态下完成 `apply_gradients → 版本 +1 → 落检查点` 后，立刻调用
+  `_supersede_queued(new_version)`：清空队列，把每个排队任务置为 `conflict`，
+  置 `conflict_with_version`、释放特征/标签、归还行数并 `event.set()` 唤醒等待者。
+- 因为这一步发生在提交锁内、工作线程取下一条任务之前，被判定冲突的批次**不进入计算**；
+  阻塞在 `wait=true` 的请求随即收到 **409**；腾出的行数立刻可被新请求使用。
+- 已在计算中的任务不属于“排队”，仍按原规则在提交时判定冲突（计算已完成，无法跳过）。
+
+### 7. 可查询与重启续训
 
 - `GET /weights`、`GET /momentum`、`GET /freeze`、`GET /state`（含 in-flight 任务、队列长度、最后一步）。
 - 每次成功提交、每次冻结翻转、每次 reset 都落检查点；重启自动加载最后状态（权重、动量、版本、冻结标记、代际）。
@@ -43,12 +62,14 @@
 环境：Python 3.11.2 / NumPy 2.4.6 / FastAPI 0.165.0 / Uvicorn 0.55.0 / Pydantic 2.14.4（本机无 Docker，
 Dockerfile 与 compose 已做静态校验，未实机构建，见余项）。
 
-### 1. 单元测试 `pytest tests/`：8/8 通过
+### 1. 单元测试 `pytest tests/`：12/12 通过
 
 含：重复批次损失下降、冻结步特征层权重/动量逐元素不变、计算中冻结只更分类头、
-冲突保留首检查点、冻结接口不被计算阻塞、重启恢复（含冻结标记与代际）、解冻后沿用动量、历史任务有界淘汰。
+冲突保留首检查点、冻结接口不被计算阻塞、重启恢复（含冻结标记与代际）、解冻后沿用动量、历史任务有界淘汰；
+新增 4 项容量测试：整批准入与 429 计数、等待超时仍占行、提交后排队任务全部冲突且行数归还、
+排队任务被外部先行提交时行数立即可复用。
 
-### 2. 黑盒 HTTP 自测 `scripts/selftest.py`：27/27 通过
+### 2. 黑盒 HTTP 自测 `scripts/selftest.py`：41/41 通过
 
 重点场景实测数据（一步 `compute_delay=0.8s`，计算开始后先冻结再解冻）：
 
@@ -56,6 +77,18 @@ Dockerfile 与 compose 已做静态校验，未实机构建，见余项）。
 - 任务最终 `status=committed`、`frozen_at_start=false`、`feature_updated=false`；
 - W1/b1 权重与动量与开算前**逐元素相等**，W2/b2 权重已更新；
 - 解冻后下一步 `feature_updated=true`，W1/b1 权重重新变化，特征层动量在保留的非零缓冲上继续累积。
+
+容量与冲突实测（`FT_TRAIN_CAPACITY_ROWS=24`，见自测第 7、8 组）：
+
+- 提交 24 行、`compute_delay=1.5s`、`wait_timeout=0.1`：接口 200 返回 `status=running`，
+  `GET /state` 的 `capacity={capacity_rows:24, used_rows:24, remaining_rows:0}`；
+- 此时再提交 1 行：**HTTP 429**，`detail.remaining_rows=0`，`requested_rows=1`，整批未受理；
+- 1.5 s 后任务 `committed`，`used_rows` 归零，`features_released=true`，`GET /train/{id}` 仍返回结果；
+- 1 个计算中 + 3 个排队（每批 6 行，共满 24 行）：首个提交版本 1 后，3 个排队任务
+  **全部立即收到 HTTP 409**，`conflict_with_version=1`、`features_released=true`、`capacity_held=false`，
+  `used_rows` 立即归零；随后 24 行整批提交成功（版本 2），证明行数立即可复用。
+- 另用阻塞式 `wait=true` 的 3 个客户端复测：首个任务 1.5 s 完成后，3 个等待请求在 **1.30 s**
+  时同时收到 409（计算耗时内），无请求被计算，结束后容量恢复 24/24。
 
 ### 3. 并发压力 `scripts/stress.py`：通过
 
@@ -71,8 +104,8 @@ Dockerfile 与 compose 已做静态校验，未实机构建，见余项）。
 ### 5. 其他
 
 - 输入校验：维度不符、标签越界、空批次、特征/标签数量不一致均 422 且带中文说明；未知任务 404。
-- `/docs` Swagger UI 与 `/openapi.json` 正常（8 个路径全部注册）。
-- `scripts/demo.sh` 端到端演示通过。
+- `/docs` Swagger UI 与 `/openapi.json` 正常（8 个路径全部注册；`POST /train` 的 429 响应已在 OpenAPI 中声明）。
+- `scripts/demo.sh` 端到端演示通过，新增第 6 节（容量 429 / 超时占行）与第 7 节（版本冲突归还行数）。
 
 ## 三、余项与限制
 
@@ -85,3 +118,6 @@ Dockerfile 与 compose 已做静态校验，未实机构建，见余项）。
 4. 当前为单机本地 API、无鉴权；按需求定位为内网/本地微调工具，如需上多用户环境应补认证与配额。
 5. 依赖版本在 `requirements.txt` 中用下限+上限区间约束，未锁死到具体补丁版本；
    生产部署建议改用 `pip-compile` 生成完全锁定的锁文件。
+6. 容量上限按**行数**计量（题目要求），不按字节或特征维度加权；容量是进程内的准入控制，
+   多副本部署时每个副本各自计数。也被判定冲突的批次不参与计算，但如果它在 HTTP 层读入 body
+   时已经占用了瞬时内存，这部分由请求体大小限制（默认无）约束，未单独限流。
